@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3D investigation maquette sample (Fern-style) - scene template</title>
+<style>
+  html, body { margin: 0; background: #05080c; }
+  canvas { display: block; max-width: 100vw; max-height: 100vh; margin: 0 auto; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+/*
+  3D maquette reconstruction sample, 18 s, 30 fps. Three.js r160 rendered offscreen, composited with Canvas2D overlays.
+  FICTIONAL event. Units are metres.
+    A 0.0-5.0   Orbit the lit cutaway maquette. Title and scene clock appear.
+    B 5.0-12.0  Track a walking figure down the corridor; a red beam is broken at 3.30 m. Footprints stay behind.
+    C 12.0-18.0 Rise to a plan view. Dimension line, footprints, three timestamps, finding.
+  Edit WALK, the room builder and SCENE_CLOCK. Every frame is a pure function of t.
+*/
+import * as THREE from 'three';
+
+const STORY = { title: 'THE CORRIDOR', sub: 'A fictional reconstruction built for this template', finding: '6.60 m in 7 seconds', findingSub: 'Plan view. Distances illustrative.', beamLabel: 'BEAM BROKEN' };
+const WALK = { x0: 0, x1: 6.6, z: 0, t0: 5.6, t1: 12.6, stride: 0.55 };   // film seconds; 12 steps of 0.55 m
+const SCENE_CLOCK = { h: 2, m: 18, s0: 0 };                                // scene time 02:18:00 at the first step
+const EVENTS3 = [{ x: 0, label: '02:18:00' }, { x: 3.3, label: '02:18:03.5' }, { x: 6.6, label: '02:18:07' }];
+
+const Q = new URLSearchParams(location.search);
+const P = Q.get('aspect') === '9:16';
+const W = P ? 1080 : 1920, H = P ? 1920 : 1080, FPS = 30, DURATION = 18;
+const SAFE = P ? { l: 72, r: 1008, t: 140, b: 1700 } : { l: 96, r: 1824, t: 72, b: 988 };
+const cv = document.getElementById('stage'); cv.width = W; cv.height = H; const ctx = cv.getContext('2d');
+const C = { night: '#0A1420', steel: '#90A4AF', cyan: '#72E6FF', amber: '#FFAA42', red: '#FF3752', paper: '#F4F4EC' };
+const SANS = "'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif";
+const MONO = "'JetBrains Mono', 'IBM Plex Mono', 'DejaVu Sans Mono', monospace";
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x)), lerp = (a, b, k) => a + (b - a) * k, seg = (t, a, b) => clamp((t - a) / (b - a));
+const eio = k => k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2, eo = k => 1 - Math.pow(1 - k, 3), sine = k => 0.5 - 0.5 * Math.cos(Math.PI * k);
+
+// ---------- three.js world ----------
+const gl = document.createElement('canvas'); gl.width = W; gl.height = H;
+const renderer = new THREE.WebGLRenderer({ canvas: gl, antialias: true, preserveDrawingBuffer: true });
+renderer.setSize(W, H, false); renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05; renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(C.night); scene.fog = new THREE.Fog(C.night, 22, 48);
+const camera = new THREE.PerspectiveCamera(P ? 50 : 34, W / H, 0.1, 200);
+
+const clay = new THREE.MeshStandardMaterial({ color: 0xb9c6cc, roughness: 0.82, metalness: 0.0 });
+const clayDark = new THREE.MeshStandardMaterial({ color: 0x5d6d78, roughness: 0.9 });
+const floorMat = new THREE.MeshStandardMaterial({ color: 0x2b3742, roughness: 0.95 });
+const deskMat = new THREE.MeshStandardMaterial({ color: 0x8a6a46, roughness: 0.7 });
+const figMat = new THREE.MeshStandardMaterial({ color: 0xe9ecea, roughness: 0.6 });
+function box(w, h, d, x, y, z, mat = clay) { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; scene.add(m); return m; }
+
+// plinth + floor
+box(16, 0.5, 9, 3.3, -0.25, 0, clayDark);
+const floor = box(15.4, 0.04, 8.4, 3.3, 0.02, 0, floorMat);
+// floor grid (survey tiles, 0.5 m)
+const grid = new THREE.GridHelper(15, 30, 0x3c5566, 0x2f4250); grid.position.set(3.3, 0.05, 0); scene.add(grid);
+// walls: low cutaway height so the camera sees in; corridor along x between z=-1 and z=+1
+const WH = 1.25, T = 0.18;
+box(9.4, WH, T, 3.3, WH / 2, -1.1);                 // corridor north wall
+box(4.2, WH, T, 0.0, WH / 2, 1.1); box(4.2, WH, T, 6.8, WH / 2, 1.1);   // south wall with an opening to room B
+box(T, WH, 2.2, -1.4, WH / 2, 0); box(T, WH, 2.2, 8.0, WH / 2, 0);    // corridor ends
+box(T, WH, 3.2, 1.9, WH / 2, 2.7); box(T, WH, 3.2, 4.7, WH / 2, 2.7); box(2.98, WH, T, 3.3, WH / 2, 4.3); // room B
+box(5.0, WH, T, 3.3, WH / 2, -3.9); box(T, WH, 2.8, 0.8, WH / 2, -2.5); box(T, WH, 2.8, 5.8, WH / 2, -2.5); // north office
+// door leaf (hinged, swings open during shot B)
+const doorPivot = new THREE.Group(); doorPivot.position.set(2.0, 0, 1.1); scene.add(doorPivot);
+const door = new THREE.Mesh(new THREE.BoxGeometry(1.35, 1.5, 0.06), clay); door.position.set(0.68, 0.75, 0); door.castShadow = true; doorPivot.add(door);
+// props: desk + ledger, shelves, cabinets
+box(1.6, 0.08, 0.8, 3.3, 0.75, -3.0, deskMat); for (const [x, z] of [[2.6, -3.3], [4.0, -3.3], [2.6, -2.7], [4.0, -2.7]]) box(0.06, 0.72, 0.06, x, 0.37, z, deskMat);
+box(0.5, 0.04, 0.35, 3.1, 0.81, -3.0, new THREE.MeshStandardMaterial({ color: 0xF4F4EC, roughness: 0.9 }));
+for (let i = 0; i < 3; i++) box(0.5, 1.2, 0.4, 2.4 + i * 0.6, 0.6, 4.0);
+box(0.9, 1.0, 0.6, 7.3, 0.5, -0.6);
+// red beam across the corridor at x = 3.3
+const beamMat = new THREE.MeshBasicMaterial({ color: 0xff3752, transparent: true, opacity: 0.9 });
+const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 2.1, 8), beamMat); beam.rotation.x = Math.PI / 2; beam.position.set(3.3, 0.9, 0); scene.add(beam);
+const beamGlow = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 2.1, 8), new THREE.MeshBasicMaterial({ color: 0xff3752, transparent: true, opacity: 0.18, depthWrite: false })); beamGlow.rotation.x = Math.PI / 2; beamGlow.position.copy(beam.position); scene.add(beamGlow);
+for (const z of [-1.0, 1.0]) box(0.12, 0.2, 0.08, 3.3, 0.9, z, clayDark);
+
+// lights: warm key spot with shadows, cool fill, amber desk lamp, red bounce near the beam
+scene.add(new THREE.HemisphereLight(0x8fb4d0, 0x101820, 0.55));
+const key = new THREE.SpotLight(0xffd7a8, 340, 40, 0.55, 0.6, 1.6); key.position.set(-2, 12, 7); key.target.position.set(3.3, 0, 0); key.castShadow = true; key.shadow.mapSize.set(2048, 2048); key.shadow.bias = -0.0004; scene.add(key, key.target);
+const rim = new THREE.DirectionalLight(0x6fd8ff, 0.6); rim.position.set(10, 6, -8); scene.add(rim);
+const lamp = new THREE.PointLight(0xffaa42, 6, 4, 2); lamp.position.set(3.6, 1.3, -3.0); scene.add(lamp);
+const redBounce = new THREE.PointLight(0xff3752, 0, 3, 2); redBounce.position.set(3.3, 0.9, 0); scene.add(redBounce);
+
+// dust in the key light (seeded)
+{ const r = mulberry32(42), n = 500, pos = new Float32Array(n * 3); for (let i = 0; i < n; i++) { pos[i * 3] = -1 + r() * 9; pos[i * 3 + 1] = 0.2 + r() * 3.5; pos[i * 3 + 2] = -3.5 + r() * 7; }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  var dust = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xfff1dc, size: 0.025, transparent: true, opacity: 0.5, depthWrite: false })); scene.add(dust); var dust0 = pos.slice(); }
+
+// mannequin: pelvis group, torso, head, two-segment legs and arms
+const fig = new THREE.Group(); scene.add(fig);
+function cap(r, l, mat = figMat) { const m = new THREE.Mesh(new THREE.CapsuleGeometry(r, l, 6, 12), mat); m.castShadow = true; return m; }
+const torso = cap(0.17, 0.42); torso.position.y = 1.22; fig.add(torso);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 20, 16), figMat); head.position.y = 1.66; head.castShadow = true; fig.add(head);
+function limb(x, y, upper, lower, r) {
+  const hip = new THREE.Group(); hip.position.set(0, y, x); fig.add(hip);
+  const a = cap(r, upper); a.position.y = -upper / 2 - r; hip.add(a);
+  const knee = new THREE.Group(); knee.position.y = -upper - r * 2; hip.add(knee);
+  const b = cap(r * 0.9, lower); b.position.y = -lower / 2 - r; knee.add(b);
+  return { hip, knee };
+}
+const legL = limb(0.11, 0.95, 0.36, 0.36, 0.075), legR = limb(-0.11, 0.95, 0.36, 0.36, 0.075);
+const armL = limb(0.24, 1.48, 0.26, 0.24, 0.05), armR = limb(-0.24, 1.48, 0.26, 0.24, 0.05);
+// footprints (instanced flat ovals), revealed as the figure passes
+const NSTEP = Math.round((WALK.x1 - WALK.x0) / WALK.stride);
+const fpMat = new THREE.MeshBasicMaterial({ color: 0x72e6ff, transparent: true, opacity: 0.85 });
+const prints = []; for (let i = 0; i <= NSTEP; i++) { const m = new THREE.Mesh(new THREE.CircleGeometry(0.08, 16), fpMat); m.scale.set(1.6, 1, 0.7); m.rotation.x = -Math.PI / 2; m.position.set(WALK.x0 + i * WALK.stride, 0.06, (i % 2 ? -0.11 : 0.11)); m.visible = false; scene.add(m); prints.push(m); }
+
+function walkX(t) { return lerp(WALK.x0, WALK.x1, clamp((t - WALK.t0) / (WALK.t1 - WALK.t0))); }
+function poseFigure(t) {
+  const x = walkX(t), moving = t > WALK.t0 && t < WALK.t1, ph = (x - WALK.x0) / WALK.stride * Math.PI;
+  const amp = moving ? 1 : 0.0;
+  fig.position.set(x, Math.abs(Math.sin(ph)) * 0.035 * amp, WALK.z);
+  fig.rotation.y = 0; // facing +x (limbs swing about z axis)
+  const swing = Math.sin(ph) * 0.48 * amp;
+  legL.hip.rotation.z = swing; legR.hip.rotation.z = -swing;
+  legL.knee.rotation.z = -Math.max(0, -Math.cos(ph)) * 0.7 * amp; legR.knee.rotation.z = -Math.max(0, Math.cos(ph)) * 0.7 * amp;
+  armL.hip.rotation.z = -swing * 0.8; armR.hip.rotation.z = swing * 0.8; armL.knee.rotation.z = 0.25; armR.knee.rotation.z = 0.25;
+  torso.rotation.x = Math.sin(ph) * 0.04 * amp;
+  prints.forEach((m, i) => m.visible = x >= WALK.x0 + i * WALK.stride - 0.01 && t >= WALK.t0);
+}
+
+// ---------- camera choreography ----------
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function camAt(t) {
+  const target = V(3.3, 0.6, 0.3);
+  // A: orbit 210 deg -> 300 deg around the maquette, high three-quarter view
+  const orbit = a => { const R = P ? 17 : 15.5; return V(3.3 + Math.cos(a) * R, P ? 10.5 : 8.5, Math.sin(a) * R); };
+  const aA = lerp(2.2, 1.25, sine(seg(t, 0, 5.4)));
+  let pos = orbit(aA), look = target.clone(), up = V(0, 1, 0);
+  // B: track beside the figure, low and close
+  const fx = walkX(t), trackPos = V(fx + (P ? 0.6 : 1.2), P ? 6.4 : 5.2, P ? 6.2 : 5.0), trackLook = V(fx + 0.5, 0.7, 0);
+  const kB = eio(seg(t, 4.6, 6.4)) * (1 - eio(seg(t, 12.2, 14.4)));
+  pos.lerp(trackPos, kB); look.lerp(trackLook, kB);
+  // C: rise into a top-down plan
+  const kC = eio(seg(t, 12.2, 15.6)), plan = V(3.3, P ? 21 : 17, 0.35);
+  pos.lerp(plan, kC); look.lerp(V(3.3, 0, 0.3), kC);
+  up.lerp(V(0, 0, -1), kC).normalize();
+  return { pos, look, up };
+}
+
+// ---------- 2D overlay ----------
+let TEXTS = [];
+function text(s, x, y, font, color, align = 'left', alpha = 1, spacing = 0) {
+  if (alpha <= 0.01) return 0; ctx.save(); ctx.globalAlpha *= alpha; ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; if (spacing) ctx.letterSpacing = spacing + 'px'; ctx.fillText(s, x, y);
+  const m = ctx.measureText(s), w = m.width, a = m.actualBoundingBoxAscent || 20, d = m.actualBoundingBoxDescent || 4, x0 = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+  if (ctx.globalAlpha > 0.45) TEXTS.push({ text: s, x: x0, y: y - a, w, h: a + d }); ctx.restore(); return w;
+}
+function proj(v) { const p = v.clone().project(camera); return [(p.x * 0.5 + 0.5) * W, (-p.y * 0.5 + 0.5) * H, p.z < 1]; }
+function sceneClock(t) {
+  const k = clamp((t - WALK.t0) / (WALK.t1 - WALK.t0)), secs = k * 7.0, s = Math.floor(secs), fr = Math.floor((secs - s) * 30);
+  const pad = n => String(n).padStart(2, '0'); return `${pad(SCENE_CLOCK.h)}:${pad(SCENE_CLOCK.m)}:${pad(SCENE_CLOCK.s0 + s)}:${pad(fr)}`;
+}
+let GRAIN = [];
+function overlay(t) {
+  // vignette + grain
+  const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.7); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.6)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = 0.5; ctx.fillStyle = ctx.createPattern(GRAIN[Math.floor(t * FPS) % GRAIN.length], 'repeat'); ctx.fillRect(0, 0, W, H); ctx.restore();
+  // title
+  const tk = seg(t, 0.6, 1.4) * (1 - seg(t, 4.2, 4.9));
+  text(STORY.title, P ? W / 2 : SAFE.l, P ? SAFE.t + 120 : SAFE.b - 90, `200 ${P ? 84 : 80}px ${SANS}`, C.paper, P ? 'center' : 'left', tk, lerp(30, 16, eo(seg(t, 0.6, 2.4))));
+  text(STORY.sub, P ? W / 2 : SAFE.l, P ? SAFE.t + 180 : SAFE.b - 36, `400 ${P ? 32 : 30}px ${SANS}`, 'rgba(244,244,236,0.7)', P ? 'center' : 'left', tk);
+  // scene clock (top centre) + timeline rail
+  const ck = seg(t, 1.0, 1.6);
+  if (ck > 0) {
+    const cx = W / 2, cy = P ? SAFE.t + (t < 5 ? 300 : 60) : SAFE.t + 40;
+    ctx.save(); ctx.globalAlpha = ck; ctx.fillStyle = 'rgba(5,10,16,0.65)'; ctx.fillRect(cx - 240, cy - 10, 480, 86); ctx.restore();
+    text('SCENE TIME', cx, cy + 20, `600 18px ${SANS}`, C.cyan, 'center', ck, 5);
+    text(sceneClock(t), cx, cy + 66, `500 42px ${MONO}`, C.paper, 'center', ck);
+  }
+  // distance ruler during the walk
+  const rk = seg(t, 5.4, 6.0) * (1 - seg(t, 12.6, 13.2));
+  if (rk > 0) {
+    const x0 = SAFE.l + 40, x1 = SAFE.r - 40, y = SAFE.b - 50, k = (walkX(t) - WALK.x0) / (WALK.x1 - WALK.x0);
+    ctx.save(); ctx.globalAlpha = rk; ctx.strokeStyle = 'rgba(244,244,236,0.6)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
+    for (let i = 0; i <= 44; i++) { const x = lerp(x0, x1, i / 44); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y - (i % 4 ? 10 : 22)); ctx.stroke(); }
+    ctx.fillStyle = C.amber; ctx.beginPath(); ctx.moveTo(lerp(x0, x1, k), y + 4); ctx.lineTo(lerp(x0, x1, k) - 12, y + 24); ctx.lineTo(lerp(x0, x1, k) + 12, y + 24); ctx.fill(); ctx.restore();
+    ctx.save(); ctx.globalAlpha = rk * 0.85; ctx.fillStyle = 'rgba(5,10,16,0.9)'; ctx.fillRect(lerp(x0, x1, k) - 80, y - 70, 160, 48); ctx.restore();
+    text(`${(k * 6.6).toFixed(2)} m`, lerp(x0, x1, k), y - 34, `600 30px ${MONO}`, C.amber, 'center', rk);
+  }
+  // beam label when the beam is broken
+  const bk = seg(t, 9.0, 9.4) * (1 - seg(t, 12.0, 12.4));
+  if (bk > 0) { const [x, y] = proj(V(3.3, 0.9, -0.5)); const lx = clamp(x, SAFE.l + 160, SAFE.r - 160), ly = clamp(y - 90, SAFE.t + 220, SAFE.b - 200);
+    ctx.save(); ctx.globalAlpha = bk; ctx.strokeStyle = C.red; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(lx, ly + 12); ctx.stroke(); ctx.restore();
+    ctx.save(); ctx.globalAlpha = bk * 0.9; ctx.fillStyle = 'rgba(5,10,16,0.92)'; ctx.fillRect(lx - 140, ly - 36, 280, 50); ctx.restore();
+    text(STORY.beamLabel, lx, ly, `700 30px ${SANS}`, C.red, 'center', bk, 4); }
+  // plan annotations
+  const pk = seg(t, 15.2, 16.0);
+  if (pk > 0) {
+    const [ax, ay] = proj(V(WALK.x0, 0.06, -0.6)), [bx, by] = proj(V(WALK.x1, 0.06, -0.6));
+    ctx.save(); ctx.globalAlpha = pk; ctx.strokeStyle = C.paper; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(lerp(ax, bx, eo(pk)), lerp(ay, by, eo(pk))); ctx.stroke();
+    for (const [x, y] of [[ax, ay], [bx, by]]) { ctx.beginPath(); ctx.moveTo(x - 0, y - 16); ctx.lineTo(x, y + 16); ctx.stroke(); }
+    ctx.restore();
+    text('6.60 m', (ax + bx) / 2, (ay + by) / 2 - 18, `600 ${P ? 34 : 32}px ${MONO}`, C.paper, 'center', pk);
+    EVENTS3.forEach((e, i) => { const k = seg(t, 15.6 + i * 0.3, 16.0 + i * 0.3); const [x, y] = proj(V(e.x, 0.06, 0.4)); const col = i === 1 ? C.red : C.cyan;
+      ctx.save(); ctx.globalAlpha = k; ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 8, 0, 7); ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y + (P ? 70 : 60)); ctx.stroke(); ctx.restore();
+      ctx.save(); ctx.globalAlpha = k * 0.85; ctx.fillStyle = 'rgba(5,10,16,0.9)'; ctx.fillRect(x - 92, y + (P ? 68 : 58), 184, 44); ctx.restore();
+      text(e.label, x, y + (P ? 100 : 90), `500 26px ${MONO}`, col, 'center', k); });
+    const fx = P ? W / 2 : SAFE.l, fy = P ? SAFE.b - 120 : SAFE.b - 70;
+    text(STORY.finding, fx, fy, `300 ${P ? 64 : 60}px ${SANS}`, C.paper, P ? 'center' : 'left', seg(t, 16.4, 17.0), 4);
+    text(STORY.findingSub, fx, fy + 46, `400 28px ${SANS}`, 'rgba(244,244,236,0.7)', P ? 'center' : 'left', seg(t, 16.6, 17.2));
+  }
+  const f = Math.min(seg(t, 0, 0.5), 1 - seg(t, DURATION - 0.5, DURATION)); if (f < 1) { ctx.fillStyle = `rgba(0,0,0,${1 - f})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function renderAt(t) {
+  t = clamp(t, 0, DURATION - 1e-6); TEXTS = [];
+  poseFigure(t);
+  doorPivot.rotation.y = -eio(seg(t, 3.0, 4.6)) * 1.25;
+  const broken = Math.abs(walkX(t) + 0.3 - 3.3) < 0.35 && t > WALK.t0 && t < WALK.t1;  // the lead leg crosses about 0.3 m ahead of the body
+  beam.material.opacity = broken ? 0.25 : 0.9; redBounce.intensity = broken ? 4 : 0.6;
+  lamp.intensity = 5 + Math.sin(t * 13.7) * 0.25;
+  { const p = dust.geometry.attributes.position; for (let i = 0; i < p.count; i++) { p.array[i * 3 + 1] = dust0[i * 3 + 1] + Math.sin(t * 0.4 + i) * 0.08; p.array[i * 3] = dust0[i * 3] + Math.sin(t * 0.23 + i * 1.7) * 0.06; } p.needsUpdate = true; }
+  const c = camAt(t); camera.position.copy(c.pos); camera.up.copy(c.up); camera.lookAt(c.look); camera.updateMatrixWorld();
+  renderer.render(scene, camera);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(gl, 0, 0);
+  overlay(t);
+}
+
+for (let k = 0; k < 6; k++) { const c = document.createElement('canvas'); c.width = c.height = 360; const g = c.getContext('2d'), d = g.createImageData(360, 360), r = mulberry32(600 + k); for (let i = 0; i < d.data.length; i += 4) { const v = r() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 22; } g.putImageData(d, 0, 0); GRAIN.push(c); }
+const ready = (async () => { if (document.fonts) await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]); renderAt(0); })();
+window.__scene = { duration: DURATION, fps: FPS, width: W, height: H, ready, renderAt: t => renderAt(t), texts: t => { renderAt(t); return TEXTS.slice(); },
+  events: [{ t: 0.6, sfx: 'room_tone_in', gain: 0.5 }, { t: 3.0, sfx: 'door_creak', gain: 0.5 }, ...Array.from({ length: NSTEP }, (_, i) => ({ t: +(WALK.t0 + (i + 0.5) * (WALK.t1 - WALK.t0) / NSTEP).toFixed(3), sfx: 'footstep', gain: 0.4 })),
+           { t: 9.1, sfx: 'beam_alarm_tick', gain: 0.6 }, { t: 12.4, sfx: 'camera_rise_swell', gain: 0.5 }, { t: 16.4, sfx: 'low_hit', gain: 0.6 }] };
+if (!Q.has('capture')) ready.then(() => { const t0 = performance.now(); const loop = now => { renderAt(((now - t0) / 1000) % DURATION); requestAnimationFrame(loop); }; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
