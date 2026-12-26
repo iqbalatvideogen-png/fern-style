@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fern-style demo - 23 metres (stopping distance reconstruction)</title>
+<style>
+  html, body { margin: 0; background: #05080c; }
+  canvas { display: block; max-width: 100vw; max-height: 100vh; margin: 0 auto; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+/*
+  Fern-style demo film, 36 s, 30 fps, 16:9 (9:16 renders but is not tuned). Picture only: captions come from cc.srt.
+  Topic: typical stopping distances from the UK Highway Code (dry road):
+    30 mph = 9 m thinking + 14 m braking = 23 m     40 mph = 12 m thinking + 24 m braking = 36 m
+  A residential street rebuilt as a clay maquette (scale model, not a real place). A ball rolls out 25 m ahead of a car.
+    A1 0.0-4.6   HOOK      low kerb view, ball rolls out, freeze, "23 m"
+    A2 4.6-10.6  SETUP     crane up into an orbit of the whole maquette, 25 m dimension line
+    A3 10.6-18.4 MECHANISM track beside the car, x0.5 replay: thinking strip (cyan) then braking strip (amber)
+    A4 18.4-26.6 TURN      wide side view, 40 mph ghost replays the same moment, passes the ball, stops at 36 m
+    A5 26.6-32.4 PAYOFF    rise to plan, two dimension bars, finding "+10 mph = +13 m"
+    A6 32.4-36.0 OUT       plan drift, source line, fade
+  Scene time (real seconds after the ball is seen) is separate from film time and shown on the clock.
+*/
+import * as THREE from 'three';
+
+const Q = new URLSearchParams(location.search);
+const P = Q.get('aspect') === '9:16';
+const W = P ? 1080 : 1920, H = P ? 1920 : 1080, FPS = 30, DURATION = 36;
+const SAFE = P ? { l: 72, r: 1008, t: 140, b: 1480 } : { l: 96, r: 1824, t: 72, b: 900 };   // b = top of the caption band
+const cv = document.getElementById('stage'); cv.width = W; cv.height = H; const ctx = cv.getContext('2d');
+const C = { night: '#0A1420', steel: '#90A4AF', cyan: '#72E6FF', amber: '#FFAA42', red: '#FF3752', paper: '#F4F4EC' };
+const SANS = "'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif";
+const MONO = "'JetBrains Mono', 'IBM Plex Mono', 'DejaVu Sans Mono', monospace";
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x)), lerp = (a, b, k) => a + (b - a) * k, seg = (t, a, b) => clamp((t - a) / (b - a));
+const eio = k => k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2, eo = k => 1 - Math.pow(1 - k, 3), sine = k => 0.5 - 0.5 * Math.cos(Math.PI * k);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+// ---------- facts (UK Highway Code typical stopping distances, dry road) ----------
+const MPH = 0.44704;
+function carModel(mph, think, brake) { const v = mph * MPH, tr = think / v, a = v * v / (2 * brake); return { v, tr, a, tb: v / a, think, brake }; }
+const CAR30 = carModel(30, 9, 14), CAR40 = carModel(40, 12, 24);
+function travel(m, s) {            // distance travelled (m) and speed (m/s) s seconds after the hazard is seen
+  if (s <= 0) return { d: m.v * s, v: m.v };
+  if (s < m.tr) return { d: m.v * s, v: m.v };
+  const u = Math.min(s - m.tr, m.tb);
+  return { d: m.think + m.v * u - 0.5 * m.a * u * u, v: Math.max(0, m.v - m.a * u) };
+}
+const BALL_X = 25;                 // ball crosses the lane 25 m ahead of the car's front bumper
+const LANE_Z = 1.05;               // moving-lane centre; road z -4..4, parking strips at |z| 2.1..4
+// film time -> scene time (seconds after the ball is seen)
+const sMain = t => t < 2.4 ? t - 2.4 : t < 11.0 ? 0 : (t - 11.0) * 0.5;          // A1 real time, freeze, A3 x0.5
+// A4: x0.5, freeze for 0.8 s as the ghost's bumper reaches the ball line (speed readable), then x0.75 to the stop
+const S_PASS = CAR40.tr + (CAR40.v - Math.sqrt(CAR40.v ** 2 - 2 * CAR40.a * (BALL_X - CAR40.think))) / CAR40.a, T_PASS = 19.4 + S_PASS * 2;
+const sGhost = t => t < 19.4 ? 0 : t < T_PASS ? (t - 19.4) * 0.5 : t < T_PASS + 0.8 ? S_PASS : S_PASS + (t - T_PASS - 0.8) * 0.75;
+
+// ---------- three.js world ----------
+const gl = document.createElement('canvas'); gl.width = W; gl.height = H;
+const renderer = new THREE.WebGLRenderer({ canvas: gl, antialias: true, preserveDrawingBuffer: true });
+renderer.setSize(W, H, false); renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;   // PCF (not soft) + one shadow light: CPU WebGL (swiftshader) cost
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.08; renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(C.night); scene.fog = new THREE.Fog(C.night, 70, 150);
+const camera = new THREE.PerspectiveCamera(34, W / H, 0.1, 400);
+
+const M = (color, roughness = 0.85, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness, metalness: 0, ...extra });
+const clay = M(0xb9c6cc, 0.82), clayDark = M(0x5d6d78, 0.9), clayWarm = M(0xc9bfb2, 0.85), road = M(0x26313b, 0.95), pave = M(0x6f7f8a, 0.9);
+const garden = M(0x3d4a44, 0.95), steel = M(0x90a4af, 0.6), figMat = M(0xf4f4ec, 0.6), white = new THREE.MeshBasicMaterial({ color: 0xdfe6ea });
+function box(w, h, d, x, y, z, mat = clay, shadow = true) { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); m.castShadow = shadow; m.receiveShadow = true; scene.add(m); return m; }
+
+// plinth, survey grid, road, pavements, gardens
+const X0 = -36, X1 = 52, XC = (X0 + X1) / 2, XL = X1 - X0;
+box(XL + 2, 1.0, 34, XC, -0.5, 0, clayDark);
+const grid = new THREE.GridHelper(XL, XL / 2, 0x3c5566, 0x2a3b48); grid.position.set(XC, 0.003, 0); grid.scale.z = 32 / XL; scene.add(grid);
+box(XL, 0.02, 8, XC, 0.01, 0, road, false);
+for (const s of [-1, 1]) { box(XL, 0.12, 2.6, XC, 0.06, s * 5.3, pave); box(XL, 0.14, 0.16, XC, 0.07, s * 4.0, clay); box(XL, 0.03, 9, XC, 0.015, s * 11.1, garden, false); }
+// road markings: dashed centre line, give-way style stop bar near the far end
+for (let x = X0 + 1; x < X1 - 2; x += 6) box(3, 0.005, 0.12, x + 1.5, 0.024, 0, white, false);
+// houses: far side full blocks with pitched roofs, near side cut away at 1.5 m so the low camera sees over them
+const roofGeo = (w, d, h) => { const g = new THREE.CylinderGeometry(1, 1, w, 3, 1); g.rotateZ(Math.PI / 2); g.scale(1, h, d / 2 / 0.866 * 0.5); return g; };
+const rHouse = mulberry32(7);
+for (let i = 0; i < 11; i++) {
+  const x = X0 + 4 + i * 8.2, w = 6.6 + rHouse() * 0.6, hgt = 5.4 + rHouse() * 0.8;
+  box(w, hgt, 7, x, hgt / 2, -12.4, i % 3 === 1 ? clayWarm : clay);
+  const roof = new THREE.Mesh(roofGeo(w + 0.3, 7.6, 2.2), clayDark); roof.position.set(x, hgt + 1.1, -12.4); roof.castShadow = roof.receiveShadow = true; scene.add(roof);
+  box(w, 1.1, 6.4, x, 0.55, 12.6, i % 3 === 2 ? clayWarm : clay);       // near-side cutaway houses
+  box(1.0, 2.1, 0.08, x - 1.6, 1.05, -8.86, clayDark, false);            // far-side doors
+  // garden walls with a gate gap
+  box(3.0, 0.6, 0.15, x - 2.4, 0.3, 6.75, clay); box(3.0, 0.6, 0.15, x + 2.4, 0.3, 6.75, clay);
+  box(3.0, 0.6, 0.15, x - 2.4, 0.3, -6.75, clay); box(3.0, 0.6, 0.15, x + 2.4, 0.3, -6.75, clay);
+}
+// street trees and lamps (amber practicals). Light pools are additive ground discs, not PointLights:
+// each real light multiplies fragment cost, which dominates render time on CPU WebGL.
+const lamps = [];
+const poolTex = (() => { const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 0, 64, 64, 64); r.addColorStop(0, 'rgba(255,190,110,0.55)'); r.addColorStop(0.5, 'rgba(255,170,66,0.18)'); r.addColorStop(1, 'rgba(255,170,66,0)'); g.fillStyle = r; g.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c); })();
+function glowDisc(x, y, z, size, tex, color = 0xffffff) { const m = new THREE.Mesh(new THREE.PlaneGeometry(size, size), new THREE.MeshBasicMaterial({ map: tex, color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false })); m.rotation.x = -Math.PI / 2; m.position.set(x, y, z); scene.add(m); return m; }
+for (let i = 0; i < 7; i++) {
+  const x = X0 + 9 + i * 14, s = i % 2 ? -1 : 1;
+  box(0.12, 4.2, 0.12, x, 2.1, s * 4.5, steel); box(0.9, 0.08, 0.14, x, 4.2, s * 4.1, steel);
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffd08a })); bulb.position.set(x, 4.08, s * 3.75); scene.add(bulb);
+  lamps.push(glowDisc(x, 0.14, s * 3.4, 11, poolTex));
+  const tx = x + 7, ts = -s; if (Math.abs(tx - BALL_X) < 6) continue;
+  const trunk = box(0.25, 1.8, 0.25, tx, 0.9, ts * 5.9, clayDark);
+  const crown = new THREE.Mesh(new THREE.IcosahedronGeometry(1.4, 1), M(0x7f9187, 0.9, { flatShading: true })); crown.position.set(tx, 2.9, ts * 5.9); crown.castShadow = true; scene.add(crown);
+}
+
+// cars: generic clay saloon (no brand), local +x forward, front bumper at local x = +2.1
+function makeCar(bodyMat, opts = {}) {
+  const g = new THREE.Group(), parts = [];
+  const add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = !opts.ghost; m.receiveShadow = !opts.ghost; g.add(m); parts.push(m); return m; };
+  add(new THREE.BoxGeometry(4.2, 0.62, 1.78), bodyMat, 0, 0.62, 0);
+  add(new THREE.BoxGeometry(2.25, 0.56, 1.6), bodyMat, -0.25, 1.21, 0);
+  const glass = opts.ghost ? bodyMat : M(0x1a2630, 0.3);
+  add(new THREE.BoxGeometry(0.05, 0.42, 1.44), glass, 0.88, 1.2, 0); add(new THREE.BoxGeometry(0.05, 0.42, 1.44), glass, -1.38, 1.2, 0);
+  const wheels = [];
+  for (const [x, z] of [[1.35, 0.82], [1.35, -0.82], [-1.35, 0.82], [-1.35, -0.82]]) {
+    const w = add(new THREE.CylinderGeometry(0.33, 0.33, 0.24, 16), opts.ghost ? bodyMat : M(0x151b21, 0.8), x, 0.33, z); w.rotation.x = Math.PI / 2; wheels.push(w);
+  }
+  const head = new THREE.MeshBasicMaterial({ color: 0xfff3d6, transparent: !!opts.ghost, opacity: opts.ghost ? 0.5 : 1 });
+  for (const z of [0.62, -0.62]) add(new THREE.BoxGeometry(0.06, 0.14, 0.34), head, 2.11, 0.72, z);
+  const tail = new THREE.MeshBasicMaterial({ color: 0x5a1018 });
+  for (const z of [0.66, -0.66]) add(new THREE.BoxGeometry(0.06, 0.14, 0.3), tail, -2.11, 0.74, z);
+  scene.add(g); return { g, wheels, tail, parts };
+}
+const car = makeCar(M(0xf4f4ec, 0.45));
+const beamL = new THREE.SpotLight(0xfff0d0, 140, 38, 0.42, 0.55, 1.4); beamL.position.set(2.0, 0.8, 0); car.g.add(beamL); car.g.add(beamL.target); beamL.target.position.set(14, 0, 0);
+const ghostMat = new THREE.MeshBasicMaterial({ color: 0xff3752, transparent: true, opacity: 0.0, depthWrite: false, toneMapped: false });
+const ghost = makeCar(ghostMat, { ghost: true });
+const ghostEdges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(4.2, 1.5, 1.78)), new THREE.LineBasicMaterial({ color: 0xff3752, transparent: true, opacity: 0 }));
+ghostEdges.position.y = 0.76; ghost.g.add(ghostEdges);
+// parked cars along both kerbs, with a gap at the ball's crossing point
+const parkCols = [0x4f5c66, 0x5d6a73, 0x46525b, 0x6a655d, 0x56646e];
+for (let i = 0; i < 14; i++) {
+  const x = X0 + 4 + i * 6.1; if (Math.abs(x - BALL_X) < 3.2) continue;
+  const pc = makeCar(M(parkCols[i % 5], 0.7)); pc.g.position.set(x, 0, 3.05); pc.g.rotation.y = Math.PI;
+  if (i % 3 !== 1) { const pf = makeCar(M(parkCols[(i + 2) % 5], 0.7)); pf.g.position.set(x + 2.0, 0, -3.05); }
+}
+
+// strips painted on the road: thinking (cyan) and braking (amber) for 30 mph; thin red rails for 40 mph
+function strip(color, opacity, z, w) { const m = new THREE.Mesh(new THREE.PlaneGeometry(1, w), new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, toneMapped: false, fog: false })); m.rotation.x = -Math.PI / 2; m.position.set(0, 0.03, z); m.visible = false; scene.add(m); return m; }
+const sThink = strip(0x72e6ff, 0.55, LANE_Z, 1.7), sBrake = strip(0xffaa42, 0.55, LANE_Z, 1.7);
+const gThink = strip(0x72e6ff, 0.55, LANE_Z + 1.15, 0.22), gBrake = strip(0xff3752, 0.7, LANE_Z + 1.15, 0.22);
+function setStrip(m, a, b) { const L = Math.max(0.001, b - a); m.visible = b - a > 0.02; m.scale.x = L; m.position.x = a + L / 2; }
+// skid marks during braking (dark, under the strips)
+const skidMat = new THREE.MeshBasicMaterial({ color: 0x0b0f13, transparent: true, opacity: 0.75, depthWrite: false });
+const skids = [0.82, -0.82].map(dz => { const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 0.2), skidMat); m.rotation.x = -Math.PI / 2; m.position.set(0, 0.028, LANE_Z + dz); m.visible = false; scene.add(m); return m; });
+// ball line marker: red tick across the lane at x = 25
+const ballLine = strip(0xff3752, 0.0, LANE_Z, 2.0); ballLine.visible = true; ballLine.scale.x = 0.12; ballLine.position.x = BALL_X;
+
+// the ball (amber, two-tone so the roll reads)
+const ball = new THREE.Group(); scene.add(ball);
+{ const a = new THREE.Mesh(new THREE.SphereGeometry(0.16, 20, 14, 0, Math.PI), M(0xffaa42, 0.5)), b = new THREE.Mesh(new THREE.SphereGeometry(0.16, 20, 14, Math.PI, Math.PI), M(0xf4f4ec, 0.5)); a.castShadow = b.castShadow = true; ball.add(a, b); }
+function ballAt(s) {               // z from the garden gate (7.4) across the pavement into the lane, rests at z = 1.0
+  const k = clamp((s + 2.2) / 3.0), z = lerp(7.4, 1.0, 1 - Math.pow(1 - k, 1.8));
+  const y = z > 4.0 ? 0.12 + 0.16 : 0.02 + 0.16, hop = k < 1 ? Math.abs(Math.sin(k * Math.PI * 3)) * 0.18 * (1 - k) : 0;
+  return { z, y: y + hop, roll: (7.4 - z) / 0.16 };
+}
+
+// faceless mannequin (paper = subject), walks from the gate to the kerb and stops
+const fig = new THREE.Group(); scene.add(fig);
+function cap(r, l) { const m = new THREE.Mesh(new THREE.CapsuleGeometry(r, l, 6, 12), figMat); m.castShadow = true; return m; }
+const torso = cap(0.17, 0.42); torso.position.y = 1.22; fig.add(torso);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 20, 16), figMat); head.position.y = 1.66; head.castShadow = true; fig.add(head);
+function limb(x, y, upper, lower, r) {
+  const hip = new THREE.Group(); hip.position.set(0, y, x); fig.add(hip);
+  const a = cap(r, upper); a.position.y = -upper / 2 - r; hip.add(a);
+  const knee = new THREE.Group(); knee.position.y = -upper - r * 2; hip.add(knee);
+  const b = cap(r * 0.9, lower); b.position.y = -lower / 2 - r; knee.add(b);
+  return { hip, knee };
+}
+const legL = limb(0.11, 0.95, 0.36, 0.36, 0.075), legR = limb(-0.11, 0.95, 0.36, 0.36, 0.075);
+const armL = limb(0.24, 1.48, 0.26, 0.24, 0.05), armR = limb(-0.24, 1.48, 0.26, 0.24, 0.05);
+const WALK = { x: BALL_X + 1.3, z0: 9.2, z1: 4.75, t0: 11.4, t1: 15.6, stride: 0.64 };
+const NSTEP = Math.round((WALK.z0 - WALK.z1) / WALK.stride);
+const fpMat = new THREE.MeshBasicMaterial({ color: 0x72e6ff, transparent: true, opacity: 0.9, depthWrite: false, toneMapped: false });
+const prints = []; for (let i = 0; i <= NSTEP; i++) { const m = new THREE.Mesh(new THREE.CircleGeometry(0.08, 16), fpMat); m.scale.set(0.7, 1.6, 1); m.rotation.x = -Math.PI / 2; m.position.set(WALK.x + (i % 2 ? -0.11 : 0.11), 0.13 + (WALK.z0 - i * WALK.stride > 6.6 ? -0.1 : 0), WALK.z0 - i * WALK.stride); m.visible = false; scene.add(m); prints.push(m); }
+function poseFigure(t) {
+  const k = sine(seg(t, WALK.t0, WALK.t1)), z = lerp(WALK.z0, WALK.z1, k), moving = t > WALK.t0 && t < WALK.t1;
+  const dist = WALK.z0 - z, ph = dist / WALK.stride * Math.PI, amp = moving ? Math.min(1, Math.min(t - WALK.t0, WALK.t1 - t) / 0.4) : 0;
+  const ground = z > 6.6 ? 0.03 : 0.12;
+  fig.position.set(WALK.x, ground + Math.abs(Math.sin(ph)) * 0.035 * amp, z); fig.rotation.y = Math.PI / 2;  // local +x faces -z (toward the road)
+  const swing = Math.sin(ph) * 0.48 * amp;
+  legL.hip.rotation.z = swing; legR.hip.rotation.z = -swing;
+  legL.knee.rotation.z = -Math.max(0, -Math.cos(ph)) * 0.7 * amp; legR.knee.rotation.z = -Math.max(0, Math.cos(ph)) * 0.7 * amp;
+  armL.hip.rotation.z = -swing * 0.8; armR.hip.rotation.z = swing * 0.8; armL.knee.rotation.z = 0.25; armR.knee.rotation.z = 0.25;
+  // after stopping: one arm reaches toward the road
+  const reach = seg(t, 15.8, 16.6); armL.hip.rotation.z = lerp(armL.hip.rotation.z, 1.1, eo(reach)); armL.knee.rotation.z = lerp(0.25, 0.05, reach);
+  head.position.x = lerp(0, 0.04, reach);
+  prints.forEach((m, i) => m.visible = dist >= i * WALK.stride - 0.01 && t >= WALK.t0);
+}
+
+// lights: cool moonlit key with shadows over the whole maquette, hemisphere fill, cyan rim, amber street lamps
+scene.add(new THREE.HemisphereLight(0x8fb4d0, 0x101820, 0.62));
+const key = new THREE.DirectionalLight(0xffd7a8, 1.55); key.position.set(-30, 46, 34); key.target.position.set(10, 0, 0); key.castShadow = true;
+key.shadow.mapSize.set(2048, 1024); Object.assign(key.shadow.camera, { left: -58, right: 58, top: 30, bottom: -30, near: 1, far: 160 }); key.shadow.bias = -0.0005; key.shadow.normalBias = 0.02;
+scene.add(key, key.target);
+const rim = new THREE.DirectionalLight(0x6fd8ff, 0.55); rim.position.set(40, 20, -40); scene.add(rim);
+const redGlow = glowDisc(BALL_X, 0.05, LANE_Z + 0.3, 6, poolTex, 0xff3752); redGlow.material.opacity = 0;
+
+// dust (seeded) drifting over the street
+const rD = mulberry32(42), ND = 700, dpos = new Float32Array(ND * 3);
+for (let i = 0; i < ND; i++) { dpos[i * 3] = -10 + rD() * 60; dpos[i * 3 + 1] = 0.3 + rD() * 7; dpos[i * 3 + 2] = -9 + rD() * 18; }
+const dGeo = new THREE.BufferGeometry(); dGeo.setAttribute('position', new THREE.BufferAttribute(dpos, 3));
+const dust = new THREE.Points(dGeo, new THREE.PointsMaterial({ color: 0xfff1dc, size: 0.05, transparent: true, opacity: 0.45, depthWrite: false })); scene.add(dust); const dust0 = dpos.slice();
+
+// ---------- camera: one rig per act, eased blends between them ----------
+function camAct(i, t) {
+  if (i === 0) { const k = sine(seg(t, 0, 4.6)); return { pos: V(lerp(33.5, 32.0, k), lerp(1.15, 1.45, k), lerp(-1.1, -0.8, k)), look: V(lerp(10, 12, k), 0.7, lerp(2.6, 2.2, k)), up: V(0, 1, 0), fov: 36 }; }
+  if (i === 1) { const a = lerp(2.15, 1.25, sine(seg(t, 4.6, 11.2))), R = 58; return { pos: V(12 + Math.cos(a) * R, 30, Math.sin(a) * R), look: V(12, 0, 2.5), up: V(0, 1, 0), fov: 34 }; }
+  if (i === 2) { const fx = travel(CAR30, sMain(t)).d; return { pos: V(fx - 4, 14, 10.5), look: V(lerp(fx, BALL_X, 0.45), 0.3, 1.2), up: V(0, 1, 0), fov: 38 }; }
+  if (i === 3) { const k = sine(seg(t, 18.2, 27.0)); return { pos: V(lerp(9, 24, k), 25, 19), look: V(lerp(15, 26, k), 0, -0.2), up: V(0, 1, 0), fov: 34 }; }
+  const k = sine(seg(t, 26.6, 36)); return { pos: V(17.5, lerp(56, 52, k), 0.6), look: V(17.5, 0, 0.6), up: V(0, 0, -1), fov: 34 };
+}
+const CUTS = [[4.4, 6.6], [10.4, 12.0], [17.8, 19.6], [26.9, 30.2]];   // blend windows between acts 0>1, 1>2, 2>3, 3>4
+function camAt(t) {
+  let i = 0; while (i < CUTS.length && t >= CUTS[i][1]) i++;
+  let c = camAct(i, t);
+  if (i < CUTS.length && t > CUTS[i][0]) {
+    const k = eio(seg(t, CUTS[i][0], CUTS[i][1])), n = camAct(i + 1, t);
+    // rise into plan: lift first, tilt late, so the street stays readable through the move
+    const kp = i === 3 ? eio(seg(t, CUTS[i][0] + 0.4, CUTS[i][1])) : k;
+    c = { pos: c.pos.clone().lerp(n.pos, k), look: c.look.clone().lerp(n.look, kp), up: c.up.clone().lerp(n.up, kp).normalize(), fov: lerp(c.fov, n.fov, k) };
+  }
+  if (P) c.fov = c.fov * 1.55;
+  return c;
+}
+
+// ---------- 2D overlay ----------
+let TEXTS = [];
+function text(s, x, y, font, color, align = 'left', alpha = 1, spacing = 0, role) {
+  if (alpha <= 0.01) return 0; ctx.save(); ctx.globalAlpha *= alpha; ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.letterSpacing = spacing + 'px'; ctx.fillText(s, x, y);
+  const m = ctx.measureText(s), w = m.width, a = m.actualBoundingBoxAscent || 20, d = m.actualBoundingBoxDescent || 4, x0 = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+  if (ctx.globalAlpha > 0.45) TEXTS.push({ text: s, x: x0, y: y - a, w, h: a + d, role }); ctx.restore(); return w;
+}
+function pill(x, y, w, h, alpha, fill = 'rgba(5,10,16,0.9)') { if (alpha <= 0.01) return; ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = fill; ctx.beginPath(); ctx.roundRect(x, y, w, h, h / 2); ctx.fill(); ctx.restore(); }
+function measure(s, font, spacing = 0) { ctx.save(); ctx.font = font; ctx.letterSpacing = spacing + 'px'; const w = ctx.measureText(s).width; ctx.restore(); return w; }
+function label(s, x, y, color, alpha, size = 28, mono = false) {   // centred pill label, clamped into the safe area
+  const font = mono ? `500 ${size}px ${MONO}` : `700 ${size}px ${SANS}`, sp = mono ? 0 : 3, w = measure(s, font, sp) + 44, h = size + 22;
+  const cx = clamp(x, SAFE.l + w / 2, SAFE.r - w / 2), cy = clamp(y, SAFE.t + h, SAFE.b - 10);
+  pill(cx - w / 2, cy - h + 6, w, h, alpha * 0.92); text(s, cx, cy - 7, font, color, 'center', alpha, sp); return [cx, cy];
+}
+function proj(v) { const p = v.clone().project(camera); return [(p.x * 0.5 + 0.5) * W, (-p.y * 0.5 + 0.5) * H, p.z < 1]; }
+function onScreen(v, m = 40) { const [x, y, ok] = proj(v); return ok && x > -m && x < W + m && y > -m && y < H + m ? 1 : 0; }
+function leader(x0, y0, x1, y1, color, alpha) { if (alpha <= 0.01) return; ctx.save(); ctx.globalAlpha = alpha; ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x0, y0, 5, 0, 7); ctx.fill(); ctx.restore(); }
+function dimLine(a, b, color, alpha, lw = 3, dash = null, k = 1) {   // 3D points, drawn with end ticks
+  if (alpha <= 0.01) return; const [ax, ay] = proj(a), [bx0, by0] = proj(b), bx = lerp(ax, bx0, k), by = lerp(ay, by0, k);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.strokeStyle = color; ctx.lineWidth = lw; if (dash) ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke(); ctx.setLineDash([]);
+  const nx = -(by - ay), ny = bx - ax, L = Math.hypot(nx, ny) || 1;
+  for (const [x, y] of [[ax, ay], [bx, by]]) { ctx.beginPath(); ctx.moveTo(x + nx / L * 14, y + ny / L * 14); ctx.lineTo(x - nx / L * 14, y - ny / L * 14); ctx.stroke(); }
+  ctx.restore(); return [(ax + bx) / 2, (ay + by) / 2];
+}
+function clockStr(s) { const neg = s < 0, a = Math.abs(s), sec = Math.floor(a), fr = Math.floor((a - sec) * 30 + 1e-6); return `${neg ? '-' : ' '}00:${String(sec).padStart(2, '0')}:${String(fr).padStart(2, '0')}`; }
+let GRAIN = [];
+function overlay(t) {
+  const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.32, W / 2, H / 2, Math.max(W, H) * 0.72); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.58)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = 0.5; ctx.fillStyle = ctx.createPattern(GRAIN[Math.floor(t * FPS) % GRAIN.length], 'repeat'); ctx.fillRect(0, 0, W, H); ctx.restore();
+
+  // bottom scrim behind the title (A2) and the finding (A5) so thin type stays readable over lit clay
+  const sc = Math.max(seg(t, 5.2, 6.0) * (1 - seg(t, 9.8, 10.6)), seg(t, 30.8, 31.4) * (1 - seg(t, 35.2, 35.7)));
+  if (sc > 0) { const gs = ctx.createLinearGradient(0, H * 0.56, 0, H); gs.addColorStop(0, 'rgba(5,10,16,0)'); gs.addColorStop(0.55, 'rgba(5,10,16,0.62)'); gs.addColorStop(1, 'rgba(5,10,16,0.8)'); ctx.save(); ctx.globalAlpha = sc; ctx.fillStyle = gs; ctx.fillRect(0, H * 0.56, W, H * 0.44); ctx.restore(); }
+  // scene clock, top centre (A1 from the freeze, A3, A4)
+  const ck = seg(t, 2.3, 2.7) * (1 - seg(t, 26.9, 27.3));
+  if (ck > 0) {
+    const ghostAct = t >= 18.4, s = ghostAct ? sGhost(t) : sMain(t), cx = W / 2, cy = SAFE.t + 8;
+    pill(cx - 250, cy, 500, 100, ck * 0.75, 'rgba(5,10,16,0.82)');
+    text(ghostAct ? 'SCENE TIME  ·  40 MPH' : 'SCENE TIME  ·  30 MPH', cx, cy + 32, `600 18px ${SANS}`, ghostAct ? C.red : C.cyan, 'center', ck, 5);
+    text(clockStr(Math.max(-9, s)), cx, cy + 80, `500 44px ${MONO}`, C.paper, 'center', ck);
+    const paused = (t >= 2.4 && t < 11.0) || (t >= 18.4 && t < 19.4) || (t >= T_PASS && t < T_PASS + 0.8), slow = (t >= 11.0 && t < 16.8) || (t >= 19.4 && t < T_PASS);
+    const slow2 = t >= T_PASS + 0.8 && t < 25.9, tag = paused ? 'PAUSED' : slow ? '×0.5 SLOW' : slow2 ? '×0.75 SLOW' : '';
+    if (tag) { const tw = measure(tag, `700 20px ${SANS}`, 3) + 32; pill(cx + 262, cy + 30, tw, 40, ck * 0.9, paused ? 'rgba(255,170,66,0.92)' : 'rgba(114,230,255,0.9)'); text(tag, cx + 262 + tw / 2, cy + 57, `700 20px ${SANS}`, '#0A1420', 'center', ck, 3, 'decor'); }
+  }
+
+  // A1 hook: ball tag, then the number
+  const bpos = ballAt(sMain(t)), [bx, by] = proj(V(BALL_X, bpos.y + 0.3, bpos.z));
+  const hk = seg(t, 2.4, 2.8) * (1 - seg(t, 4.4, 4.9));
+  if (hk > 0) { leader(bx, by - 6, bx + 120, by - 150, C.red, hk); label('BALL SEEN', bx + 120, by - 150, C.red, hk, 26); }
+  const nk = seg(t, 2.7, 3.2) * (1 - seg(t, 4.5, 5.0));
+  if (nk > 0) {
+    text('23 m', SAFE.l + 10, SAFE.t + 230, `200 ${Math.round(lerp(150, 140, eo(seg(t, 2.7, 4.5))))}px ${SANS}`, C.paper, 'left', nk, 6);
+    text('to stop from 30 mph', SAFE.l + 16, SAFE.t + 292, `400 34px ${SANS}`, 'rgba(244,244,236,0.78)', 'left', seg(t, 3.0, 3.4) * (1 - seg(t, 4.5, 5.0)));
+  }
+
+  // A2 setup: title, then the 25 m dimension from bumper to ball
+  const tk = seg(t, 5.4, 6.2) * (1 - seg(t, 9.6, 10.3));
+  text('THE STOPPING DISTANCE', SAFE.l, SAFE.b - 70, `200 64px ${SANS}`, C.paper, 'left', tk, lerp(26, 12, eo(seg(t, 5.4, 7.4))));
+  text('A residential street, rebuilt to scale', SAFE.l + 4, SAFE.b - 22, `400 28px ${SANS}`, 'rgba(244,244,236,0.72)', 'left', seg(t, 5.8, 6.6) * (1 - seg(t, 9.6, 10.3)));
+  const dk = seg(t, 7.0, 7.5) * (1 - seg(t, 10.4, 11.0));
+  if (dk > 0) {
+    const m = dimLine(V(0, 0.05, -1.0), V(BALL_X, 0.05, -1.0), C.paper, dk, 3, [14, 10], eio(seg(t, 7.0, 8.4)));
+    const kk = seg(t, 8.2, 8.6) * (1 - seg(t, 10.4, 11.0)); if (m) label('25 m', m[0], m[1] - 30, C.paper, kk, 30, true);
+    const [cx, cy] = proj(V(travel(CAR30, sMain(t)).d - 2.1, 2.2, LANE_Z)); label('30 MPH', cx, cy - 20, C.cyan, seg(t, 7.6, 8.0) * (1 - seg(t, 10.4, 11.0)), 24);
+  }
+
+  // A3 mechanism: live speed above the car, strip labels, outcome
+  const m3 = seg(t, 11.0, 11.4) * (1 - seg(t, 18.0, 18.5));
+  if (m3 > 0) {
+    const tr = travel(CAR30, sMain(t)), [cx, cy] = proj(V(tr.d - 2.1, 2.1, LANE_Z));
+    label(`${Math.round(tr.v / MPH)} mph`, cx, cy - 30, tr.v > 0.01 ? C.paper : C.amber, m3, 30, true);
+    const s = sMain(t);
+    const th = seg(s, CAR30.tr - 0.02, CAR30.tr + 0.18) * (1 - seg(t, 17.9, 18.4));
+    if (th > 0 && onScreen(V(4.5, 0.05, LANE_Z + 1.2))) { const [x, y] = proj(V(4.5, 0.05, LANE_Z + 1.2)); label('THINKING  9 m', x, y + 70, C.cyan, th, 26); }
+    const br = seg(s, CAR30.tr + CAR30.tb - 0.05, CAR30.tr + CAR30.tb + 0.2) * (1 - seg(t, 17.9, 18.4));
+    if (br > 0 && onScreen(V(16, 0.05, LANE_Z + 1.2))) { const [x, y] = proj(V(16, 0.05, LANE_Z + 1.2)); label('BRAKING  14 m', x, y + 70, C.amber, br, 26); }
+    const sp = seg(t, 17.0, 17.4) * (1 - seg(t, 17.95, 18.4));
+    if (sp > 0) { const [x, y] = proj(V(24, 0.4, LANE_Z - 1.4)); label('2 m TO SPARE', x, y - 120, C.paper, sp, 30); }
+  }
+
+  // A4 turn: ghost speed, ball pass, stop
+  const m4 = seg(t, 19.0, 19.4) * (1 - seg(t, 27.0, 27.4));
+  if (m4 > 0) {
+    const tr = travel(CAR40, sGhost(t)), [cx, cy] = proj(V(tr.d - 2.1, 2.0, LANE_Z));
+    label(`${Math.round(tr.v / MPH)} mph`, cx, cy - 26, tr.v > 0.01 ? C.red : C.amber, m4, 28, true);
+    const pk = seg(t, 22.3, 22.6) * (1 - seg(t, 24.4, 24.8));
+    if (pk > 0) { const [x, y] = proj(V(BALL_X, 0.3, LANE_Z)); leader(x, y, x + 10, y + 120, C.red, pk); label('PASSES THE BALL AT 27 mph', x + 10, y + 170, C.red, pk, 26); }
+    const st = seg(t, 25.7, 26.0) * (1 - seg(t, 27.0, 27.4));
+    if (st > 0) { const [x, y] = proj(V(36, 0.3, LANE_Z + 1.6)); label('STOPS AT 36 m', x, y + 90, C.red, st, 28); }
+  }
+
+  // A5 payoff: plan view dimension bars and the finding
+  const pk5 = seg(t, 29.0, 29.5) * (1 - seg(t, 35.2, 35.7));
+  if (pk5 > 0) {
+    const zA = -2.0, zB = -3.4, y0 = 0.05;
+    const kA = eio(seg(t, 29.0, 30.0)), kB = eio(seg(t, 29.6, 30.8));
+    dimLine(V(0, y0, zA), V(9, y0, zA), C.cyan, pk5, 7, null, kA);
+    if (kA > 0.6) dimLine(V(9, y0, zA), V(23, y0, zA), C.amber, pk5 * seg(kA, 0.6, 1), 7, null, seg(kA, 0.6, 1));
+    dimLine(V(0, y0, zB), V(12, y0, zB), C.cyan, pk5 * seg(t, 29.6, 29.9), 7, null, kB);
+    if (kB > 0.5) dimLine(V(12, y0, zB), V(36, y0, zB), C.red, pk5 * seg(kB, 0.5, 1), 7, null, seg(kB, 0.5, 1));
+    const [ax, ay] = proj(V(23, y0, zA)), [bx2, by2] = proj(V(36, y0, zB)), [lx, ly] = proj(V(-1, y0, zA)), [lx2, ly2] = proj(V(-1, y0, zB));
+    text('30 mph', lx - 12, ly + 10, `600 28px ${MONO}`, C.cyan, 'right', seg(t, 29.2, 29.6) * (1 - seg(t, 35.2, 35.7)));
+    text('40 mph', lx2 - 12, ly2 + 10, `600 28px ${MONO}`, C.red, 'right', seg(t, 29.8, 30.2) * (1 - seg(t, 35.2, 35.7)));
+    text('23 m', ax + 18, ay + 10, `600 30px ${MONO}`, C.paper, 'left', seg(t, 30.0, 30.4) * (1 - seg(t, 35.2, 35.7)));
+    text('36 m', bx2 + 18, by2 + 10, `600 30px ${MONO}`, C.paper, 'left', seg(t, 30.8, 31.2) * (1 - seg(t, 35.2, 35.7)));
+    const [qx, qy] = proj(V(BALL_X, y0, 3.2)); text('BALL', qx, qy + 44, `700 24px ${SANS}`, C.red, 'center', seg(t, 29.4, 29.8) * (1 - seg(t, 35.2, 35.7)), 4);
+    text('+10 mph  =  +13 m', W / 2, SAFE.b - 96, `300 72px ${SANS}`, C.paper, 'center', seg(t, 31.2, 31.8) * (1 - seg(t, 35.2, 35.7)), 3);
+    const sub = t < 33.2 ? 'Braking distance grows with the square of speed.' : 'Typical stopping distances, UK Highway Code, dry road.';
+    const sk = t < 33.2 ? seg(t, 31.8, 32.3) * (1 - seg(t, 32.8, 33.2)) : seg(t, 33.3, 33.8) * (1 - seg(t, 35.2, 35.7));
+    text(sub, W / 2, SAFE.b - 40, `400 30px ${SANS}`, 'rgba(244,244,236,0.78)', 'center', sk);
+  }
+  const f = Math.min(seg(t, 0, 0.4), 1 - seg(t, DURATION - 0.6, DURATION)); if (f < 1) { ctx.fillStyle = `rgba(0,0,0,${1 - f})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function renderAt(t) {
+  t = clamp(t, 0, DURATION - 1e-6); TEXTS = [];
+  const s = sMain(t), tr = travel(CAR30, s), sg = sGhost(t), tg = travel(CAR40, sg);
+  car.g.position.set(tr.d - 2.1, 0, LANE_Z); car.wheels.forEach(w => w.rotation.y = 0); car.wheels.forEach(w => w.rotation.z = -tr.d / 0.33);
+  const braking = s > CAR30.tr && t >= 11.0; car.tail.color.setHex(braking ? 0xff2a40 : 0x5a1018);
+  // ghost (40 mph) only in A4
+  const gA = seg(t, 18.8, 19.4) * (1 - seg(t, 28.0, 29.0));
+  ghost.g.visible = gA > 0.01; ghost.g.position.set(tg.d - 2.1, 0, LANE_Z); ghostMat.opacity = 0.32 * gA; ghostEdges.material.opacity = 0.9 * gA;
+  ghost.wheels.forEach(w => w.rotation.z = -tg.d / 0.33);
+  // strips on the road
+  const showMain = t >= 11.0;
+  setStrip(sThink, 0, showMain ? Math.min(tr.d, CAR30.think) : 0); setStrip(sBrake, CAR30.think, showMain ? Math.max(CAR30.think, tr.d) : CAR30.think);
+  skids.forEach(m => setStrip(m, CAR30.think, showMain ? Math.max(CAR30.think, tr.d - 1.0) : CAR30.think));
+  const showG = t >= 19.4 && gA > 0.01;
+  setStrip(gThink, 0, showG ? Math.min(tg.d, CAR40.think) : 0); setStrip(gBrake, CAR40.think, showG ? Math.max(CAR40.think, tg.d) : CAR40.think);
+  ballLine.material.opacity = 0.85 * seg(t, 7.4, 8.0);
+  // ball and mannequin
+  const b = ballAt(s); ball.position.set(BALL_X, b.y, b.z); ball.rotation.x = -b.roll;
+  poseFigure(t);
+  redGlow.material.opacity = Math.min(1, 1.0 * seg(t, 2.4, 2.6) * (1 - seg(t, 4.6, 5.4)) + 1.0 * seg(t, 22.3, 22.5) * (1 - seg(t, 23.4, 24.2)));
+  lamps.forEach((L, i) => L.material.opacity = 0.92 + Math.sin(t * 9.1 + i * 2.3) * 0.05);
+  { const p = dGeo.attributes.position; for (let i = 0; i < p.count; i++) { p.array[i * 3 + 1] = dust0[i * 3 + 1] + Math.sin(t * 0.4 + i) * 0.12; p.array[i * 3] = dust0[i * 3] + Math.sin(t * 0.23 + i * 1.7) * 0.1; } p.needsUpdate = true; }
+  const c = camAt(t); camera.fov = c.fov; camera.updateProjectionMatrix(); camera.position.copy(c.pos); camera.up.copy(c.up); camera.lookAt(c.look); camera.updateMatrixWorld();
+  renderer.render(scene, camera);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(gl, 0, 0);
+  overlay(t);
+}
+
+for (let k = 0; k < 6; k++) { const c = document.createElement('canvas'); c.width = c.height = 360; const g = c.getContext('2d'), d = g.createImageData(360, 360), r = mulberry32(600 + k); for (let i = 0; i < d.data.length; i += 4) { const v = r() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 22; } g.putImageData(d, 0, 0); GRAIN.push(c); }
+const ready = (async () => { if (document.fonts) { try { await Promise.race([Promise.all([document.fonts.load(`200 80px Inter`), document.fonts.load(`500 40px 'JetBrains Mono'`)]), new Promise(r => setTimeout(r, 1500))]); } catch (e) {} } renderAt(0); })();
+const steps = Array.from({ length: NSTEP }, (_, i) => ({ t: +(WALK.t0 + (i + 0.5) * (WALK.t1 - WALK.t0) / NSTEP).toFixed(3), sfx: 'tick', gain: 0.35 }));
+window.__scene = { duration: DURATION, fps: FPS, width: W, height: H, ready, renderAt: t => renderAt(t), texts: t => { renderAt(t); return TEXTS.slice(); },
+  events: [{ t: 0.4, sfx: 'swell', gain: 0.4 }, { t: 0.9, sfx: 'pop', gain: 0.4 }, { t: 1.5, sfx: 'pop', gain: 0.35 }, { t: 2.4, sfx: 'thud', gain: 0.7 }, { t: 2.8, sfx: 'click', gain: 0.5 },
+    { t: 4.6, sfx: 'whoosh', gain: 0.45 }, { t: 7.0, sfx: 'paper', gain: 0.4 }, { t: 8.3, sfx: 'tick', gain: 0.5 }, { t: 11.0, sfx: 'click', gain: 0.5 },
+    { t: 12.35, sfx: 'thud', gain: 0.6 }, { t: 12.4, sfx: 'riser', gain: 0.35 }, ...steps, { t: 16.55, sfx: 'thud', gain: 0.8 }, { t: 17.0, sfx: 'chime', gain: 0.4 },
+    { t: 18.4, sfx: 'whoosh', gain: 0.45 }, { t: 19.4, sfx: 'click', gain: 0.5 }, { t: 20.75, sfx: 'thud', gain: 0.55 }, { t: 22.48, sfx: 'sub_drop', gain: 0.7 },
+    { t: 25.75, sfx: 'thud', gain: 0.6 }, { t: 26.8, sfx: 'riser', gain: 0.5 }, { t: 29.0, sfx: 'paper', gain: 0.4 }, { t: 30.0, sfx: 'tick', gain: 0.5 }, { t: 30.8, sfx: 'tick', gain: 0.5 },
+    { t: 31.2, sfx: 'sub_drop', gain: 0.6 }, { t: 33.3, sfx: 'chime', gain: 0.35 }] };
+if (!Q.has('capture')) ready.then(() => { const t0 = performance.now(); const loop = now => { renderAt(((now - t0) / 1000) % DURATION); requestAnimationFrame(loop); }; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+1
+00:00:00,300 --> 00:00:02,400
+A ball rolls into the road.
+
+2
+00:00:02,400 --> 00:00:04,800
+A car at 30 mph needs 23 metres to stop.
+
+3
+00:00:04,900 --> 00:00:07,600
+Here is the street, rebuilt to scale.
+
+4
+00:00:07,600 --> 00:00:10,600
+The ball is 25 metres
+ahead of the car.
+
+5
+00:00:10,800 --> 00:00:13,200
+First, the driver reacts.
+That takes about two-thirds of a second.
+
+6
+00:00:13,200 --> 00:00:15,200
+The car covers 9 metres
+before the brakes even bite.
+
+7
+00:00:15,200 --> 00:00:17,000
+Then 14 metres of braking.
+
+8
+00:00:17,000 --> 00:00:18,800
+It stops with 2 metres to spare.
+
+9
+00:00:18,900 --> 00:00:22,200
+Same street, same driver, at 40 mph.
+The reaction alone now takes 12 metres.
+
+10
+00:00:22,300 --> 00:00:24,800
+It passes the ball
+still doing about 27 mph.
+
+11
+00:00:24,800 --> 00:00:26,800
+It stops 36 metres down the road.
+
+12
+00:00:27,000 --> 00:00:30,800
+From above, the difference is plain.
+
+13
+00:00:30,900 --> 00:00:33,200
+Ten mph more added 13 metres.
+Braking grows with speed squared.
+
+14
+00:00:33,300 --> 00:00:35,700
+Typical dry-road figures
+from the UK Highway Code.

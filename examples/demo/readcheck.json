@@ -1,0 +1,26 @@
+{
+  "scene": "skills/fern-style/examples/demo/demo.html",
+  "passed": true,
+  "aspects": {
+    "16:9": {
+      "passed": true,
+      "duration": 36.0,
+      "samples": [
+        1.8,
+        5.4,
+        9.0,
+        12.6,
+        16.2,
+        19.8,
+        23.4,
+        27.0,
+        30.6,
+        34.2
+      ],
+      "text_boxes_checked": 36,
+      "min_pixel_std": 29.44,
+      "max_motion": 44.792,
+      "issues": []
+    }
+  }
+}
